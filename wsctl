@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# wsctl - control the GNOME workspace session restorer
+#
+#   wsctl save [name]     capture current apps/workspaces/positions now
+#                         (optionally also store as named layout)
+#   wsctl restore [name]  relaunch windows back into the saved layout
+#                         (no name: current session, name: saved layout)
+#   wsctl layouts         list saved layout names
+#   wsctl status          show what is currently saved
+#   wsctl clear           delete the saved session (layouts are kept)
+set -euo pipefail
+
+DIR="$HOME/.config/workspace-restore"
+SESS="$DIR/session.json"
+LAYOUTS="$DIR/layouts"
+
+summary() {
+    local f="${1:-$SESS}"
+    python3 - "$f" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    print(f"no session saved in {sys.argv[1]}"); raise SystemExit
+print(f"saved at: {d['saved']}  ({len(d['entries'])} windows)")
+ws = {}
+for e in d['entries']:
+    ws.setdefault(e['ws'] if e['ws'] is not None else '?', []).append(
+        (e.get('title') or e.get('argv0') or e.get('key'),
+         f"{e['x']},{e['y']} {e['w']}x{e['h']}" + (" [max]" if e.get('maximized') else ""))
+)
+for k in sorted(ws, key=lambda x: str(x)):
+    print(f"  workspace {k}:")
+    for t, g in ws[k]:
+        print(f"    - {t}  ({g})")
+PY
+}
+
+layout_file() {
+    case "$1" in
+        */*|*.json) printf '%s' "$1" ;;
+        *)          printf '%s' "$LAYOUTS/$1.json" ;;
+    esac
+}
+
+case "${1:-status}" in
+    save)
+        mkdir -p "$DIR" "$LAYOUTS"
+        printf '' > "$DIR/trigger-save"
+        sleep 0.7
+        if [ $# -ge 2 ]; then
+            [ -f "$SESS" ] && cp "$SESS" "$(layout_file "$2")" \
+                && echo "layout saved: $2"
+        fi
+        summary ;;
+    restore)
+        mkdir -p "$DIR"
+        target=''
+        if [ $# -ge 2 ]; then
+            target="$(layout_file "$2")"
+            [ -f "$target" ] || { echo "no such layout: $2"; exit 1; }
+        fi
+        printf '%s' "$target" > "$DIR/trigger-restore"
+        echo "restore triggered${2:+ (layout: $2)}" ;;
+    layouts)
+        ls -1 "$LAYOUTS"/*.json 2>/dev/null | sed 's#.*/##; s#\.json$##' \
+            || echo "no named layouts saved yet" ;;
+    status)
+        summary ;;
+    clear)
+        rm -f "$SESS"; echo "saved session deleted" ;;
+    *)
+        sed -n '2,10p' "$0"; exit 1 ;;
+esac

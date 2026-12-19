@@ -1,0 +1,10 @@
+{
+  "uuid": "workspace-restore@patte.dev",
+  "name": "Workspace Session Restore",
+  "description": "Continuously saves open apps, their workspaces and window positions; restores the layout after login. Trigger via wsctl save|restore|status.",
+  "shell-version": [
+    "50",
+    "51"
+  ],
+  "version": 6
+}
