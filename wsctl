@@ -38,16 +38,86 @@ PY
 
 layout_file() {
     case "$1" in
-        */*|*.json) printf '%s' "$1" ;;
-        *)          printf '%s' "$LAYOUTS/$1.json" ;;
+        */*)     realpath -m -- "$1" ;;
+        *.json)  printf '%s' "$LAYOUTS/$1" ;;
+        *)       printf '%s' "$LAYOUTS/$1.json" ;;
     esac
+}
+
+write_trigger() {
+    local name="$1"
+    local value="${2:-}"
+    local tmp
+    tmp=$(mktemp "$DIR/.${name}.XXXXXX")
+    printf '%s' "$value" > "$tmp"
+    # Rename only after the payload is complete so the shell monitor cannot
+    # read a partially written restore path.
+    mv -f "$tmp" "$DIR/$name"
+}
+
+read_save_ack() {
+    python3 - "$DIR/save-ack" "$1" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        ack = json.load(f)
+    if ack.get('token') != sys.argv[2]:
+        raise SystemExit(1)
+    print(ack.get('status', ''))
+except Exception:
+    raise SystemExit(1)
+PY
+}
+
+wait_for_save() {
+    local token timeout ticks i status
+    token="$$-$RANDOM-$RANDOM"
+    rm -f "$DIR/save-ack"
+    write_trigger trigger-save "$token"
+    timeout="${WSCTL_SAVE_TIMEOUT:-10}"
+    [[ "$timeout" =~ ^[0-9]+$ ]] || timeout=10
+    ticks=$((timeout * 10))
+    for ((i = 0; i < ticks; i++)); do
+        if [ -f "$DIR/save-ack" ] && status=$(read_save_ack "$token"); then
+            case "$status" in
+                ok)
+                    rm -f "$DIR/save-ack"
+                    return 0
+                    ;;
+                deferred)
+                    echo "save deferred until restore finishes; retry after restore" >&2
+                    return 2
+                    ;;
+                failed)
+                    echo "save failed or could not clear preservation" >&2
+                    return 1
+                    ;;
+            esac
+        fi
+        sleep 0.1
+    done
+    rm -f "$DIR/trigger-save"
+    echo "save not confirmed; the extension did not acknowledge this request" >&2
+    return 1
+}
+
+wait_for_clear() {
+    local timeout ticks i
+    write_trigger trigger-clear
+    timeout="${WSCTL_CLEAR_TIMEOUT:-5}"
+    [[ "$timeout" =~ ^[0-9]+$ ]] || timeout=5
+    ticks=$((timeout * 10))
+    for ((i = 0; i < ticks; i++)); do
+        [ ! -e "$DIR/trigger-clear" ] && return 0
+        sleep 0.1
+    done
+    return 1
 }
 
 case "${1:-status}" in
     save)
         mkdir -p "$DIR" "$LAYOUTS"
-        printf '' > "$DIR/trigger-save"
-        sleep 0.7
+        wait_for_save
         if [ $# -ge 2 ]; then
             [ -f "$SESS" ] && cp "$SESS" "$(layout_file "$2")" \
                 && echo "layout saved: $2"
@@ -60,7 +130,7 @@ case "${1:-status}" in
             target="$(layout_file "$2")"
             [ -f "$target" ] || { echo "no such layout: $2"; exit 1; }
         fi
-        printf '%s' "$target" > "$DIR/trigger-restore"
+        write_trigger trigger-restore "$target"
         echo "restore triggered${2:+ (layout: $2)}" ;;
     layouts)
         ls -1 "$LAYOUTS"/*.json 2>/dev/null | sed 's#.*/##; s#\.json$##' \
@@ -68,7 +138,14 @@ case "${1:-status}" in
     status)
         summary ;;
     clear)
-        rm -f "$SESS"; echo "saved session deleted" ;;
+        mkdir -p "$DIR"
+        # A running extension consumes this trigger only after invalidating
+        # restore callbacks. If none is running, fall back to direct deletion.
+        if ! wait_for_clear; then
+            rm -f "$DIR/trigger-clear"
+        fi
+        rm -f "$SESS" "$DIR/session-preserve"
+        echo "saved session deleted" ;;
     *)
         sed -n '2,10p' "$0"; exit 1 ;;
 esac

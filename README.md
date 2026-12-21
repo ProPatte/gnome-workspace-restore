@@ -82,8 +82,16 @@ wsctl restore           # restore the session layout right now
 wsctl restore work      # restore a named layout
 wsctl layouts           # list saved layout names
 wsctl status            # show what is stored (per workspace)
-wsctl clear             # forget the stored session (named layouts are kept)
+wsctl clear             # delete the session and reset preservation (layouts kept)
 ```
+
+Layout names are stored in `~/.config/workspace-restore/layouts/`. Use an
+argument containing `/` (for example `./work.json` or an absolute path) for an
+explicit file path. `wsctl save` waits for the extension to confirm the session
+write; if it cannot confirm one, it exits nonzero instead of copying a stale
+layout. Set `WSCTL_SAVE_TIMEOUT` to change the wait in seconds (default: `10`).
+A save requested during a restore is reported as deferred and does not copy a
+named layout; retry it after the restore finishes.
 
 On login the session stored in `~/.config/workspace-restore/session.json` is
 restored automatically after a short delay (configurable), giving autostart a
@@ -125,8 +133,22 @@ chance to bring its own windows first.
 - Wayland gives no permission to restore *content* (open documents, tabs) —
   window geometry and workspace placement only. Browser tab content is up to the
   browser's own session restore.
+- If a restore cannot find every saved window, automatic saves are paused so the
+  missing entries are not silently discarded. Use `wsctl restore` to retry, or,
+  after the restore finishes, `wsctl save` to explicitly accept and save the
+  current layout. The internal
+  `session-preserve` marker keeps this guard across extension reloads;
+  `wsctl clear` resets it.
+- Same-app windows with ambiguous or missing titles are left pending instead of
+  being matched arbitrarily. Give those windows distinct titles when possible.
 
 ## Development
+
+Run the regression tests with:
+
+```bash
+node --test tests/*.test.js
+```
 
 The repository layout mirrors the installed extension:
 
@@ -135,7 +157,8 @@ extension/      → ~/.local/share/gnome-shell/extensions/workspace-restore@patt
   extension.js  (GJS, ESM)
   metadata.json
 wsctl           → ~/.local/bin/wsctl
-build.sh        → creates workspace-restore.zip for extension managers
+tests/          → Node regression tests for the shell manager and CLI
+build.sh        → creates workspace-restore@patte.dev.shell-extension.zip
 ```
 
 ## License

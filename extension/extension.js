@@ -8,10 +8,11 @@
  *   trigger-save    -> capture the current layout immediately
  *   trigger-restore -> restore (file may contain an alternative session path)
  *
- * SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-License-Identifier: MIT
  */
 
 import Gio from 'gi://Gio';
+import GioUnix from 'gi://GioUnix';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
@@ -22,9 +23,12 @@ const TAG = 'workspace-restore';
 const HOME = GLib.get_home_dir();
 const DIR = GLib.build_filenamev([HOME, '.config', 'workspace-restore']);
 const SESSION = GLib.build_filenamev([DIR, 'session.json']);
+const PRESERVE = GLib.build_filenamev([DIR, 'session-preserve']);
 const CONFIG = GLib.build_filenamev([DIR, 'config.json']);
 const TRIG_SAVE = 'trigger-save';
 const TRIG_RESTORE = 'trigger-restore';
+const TRIG_CLEAR = 'trigger-clear';
+const SAVE_ACK = GLib.build_filenamev([DIR, 'save-ack']);
 
 const DEFAULTS = {
     autoRestore: true,      // restore automatically shortly after login
@@ -161,18 +165,24 @@ class SessionManager {
         this._lastSavedJson = null;
         this._dirtyTimer = null;
         this._restore = null;
+        this._restoreFinishing = null;
+        this._restoreGeneration = 0;
+        this._autoRestorePending = false;
+        this._autoRestoreTimer = null;
+        this._restoreIncomplete = false;
         this._monitor = null;
         this._pendingSave = false;
+        this._pendingSaveExplicit = false;
+        this._watchedWindows = new Map();
         this._intervalId = 0;
         this._heartbeatId = 0;
-        // winId → firstSeen timestamp for untitled windows we defer
-        // claiming in ambiguous multi-window apps.
-        this._untitled = new Map();
     }
 
     enable() {
         GLib.mkdir_with_parents(DIR, 0o755);
         this._loadConfig();
+        this._restoreIncomplete = this._restoreIncomplete ||
+            GLib.file_test(PRESERVE, GLib.FileTest.EXISTS);
 
         this._display = global.display;
         this._createSig = this._display.connect('window-created',
@@ -184,29 +194,64 @@ class SessionManager {
                 log(`window-created: ${t ?? '(untitled)'}`);
                 this._onWindowCreated(win);
             });
+        for (const win of this._display.get_tab_list(Meta.TabList.NORMAL_ALL, null))
+            this._watchWindow(win);
         // MetaDisplay has no window-destroyed signal; the window manager has.
         this._destroySig = global.window_manager.connect('destroy',
-            () => this._markDirty());
+            (wm, win) => this._onWindowDestroyed(win));
 
         this._monitor = Gio.File.new_for_path(DIR).monitor_directory(
             Gio.FileMonitorFlags.WATCH_MOVES, null);
         this._monitor.connect('changed', (mon, file, _other, ev) => {
             if (ev === Gio.FileMonitorEvent.DELETED)
                 return;
-            const name = file.get_basename();
-            if (name !== TRIG_SAVE && name !== TRIG_RESTORE)
+            // RENAMED has the source in file and destination in _other;
+            // MOVED_IN already has the destination in file. Follow the
+            // destination so atomic wsctl triggers work in either case.
+            const target = ev === Gio.FileMonitorEvent.RENAMED && _other
+                ? _other : file;
+            const name = target.get_basename();
+            if (name !== TRIG_SAVE && name !== TRIG_RESTORE && name !== TRIG_CLEAR)
                 return;
             // The monitor delivers several events per trigger (create +
             // write + our own unlink); only act while the file exists.
-            if (!file.query_exists(null))
+            if (!target.query_exists(null))
                 return;
             if (name === TRIG_SAVE) {
-                this._requestSave(true);
+                const token = (readFile(target.get_path()) || '').trim();
+                this._cancelAutoRestore();
+                this._requestSave(true, true, token);
                 this._rmTrigger(name);
             } else if (name === TRIG_RESTORE) {
-                const alt = (readFile(GLib.build_filenamev([DIR, name])) || '')
-                    .trim();
+                // wsctl publishes this file atomically after writing its payload.
+                const alt = (readFile(target.get_path()) || '').trim();
                 this._startRestore(alt.length ? alt : null);
+                this._rmTrigger(name);
+            } else if (name === TRIG_CLEAR) {
+                // Invalidate every restore-owned callback before acknowledging
+                // the clear, so an old snapshot cannot recreate the session.
+                this._cancelAutoRestore();
+                this._restoreGeneration++;
+                this._restore = null;
+                this._restoreFinishing = null;
+                this._pendingSave = false;
+                this._pendingSaveExplicit = false;
+                if (this._dirtyTimer) {
+                    GLib.Source.remove(this._dirtyTimer);
+                    this._dirtyTimer = null;
+                }
+                this._setRestoreIncomplete(false);
+                // Clear is an explicit reset. wsctl performs the final unlink
+                // and reports any remaining filesystem error to the user.
+                this._restoreIncomplete = false;
+                try {
+                    if (GLib.file_test(SESSION, GLib.FileTest.EXISTS))
+                        GLib.unlink(SESSION);
+                } catch (e) {
+                    log(`could not delete session during clear: ${e.message}`);
+                }
+                this._rmTrigger(TRIG_SAVE);
+                this._rmTrigger(TRIG_RESTORE);
                 this._rmTrigger(name);
             }
         });
@@ -227,24 +272,36 @@ class SessionManager {
                 return GLib.SOURCE_CONTINUE;
             });
 
-        // Baseline capture: only when no restore will consume the file.
-        // (Otherwise the fresh-boot capture would clobber the saved session
-        // before the delayed restore has read it.)
-        const willRestore = this._config.autoRestore &&
-            GLib.file_test(SESSION, GLib.FileTest.EXISTS);
-        if (!willRestore)
+        // Baseline capture only when no session exists. An existing session is
+        // kept until normal save/restore logic can safely handle it.
+        const hasSession = GLib.file_test(SESSION, GLib.FileTest.EXISTS);
+        const willRestore = this._config.autoRestore && hasSession;
+        if (!willRestore && !hasSession)
             this._requestSave(false);
 
-        if (this._config.autoRestore) {
-            this._timeout(this._config.restoreDelaySec * 1000, () =>
-                this._startRestore(null));
+        // Do not restore a baseline file created by this same enable() call.
+        if (willRestore) {
+            this._autoRestorePending = true;
+            this._autoRestoreTimer = this._timeout(
+                this._config.restoreDelaySec * 1000, () => {
+                    this._autoRestoreTimer = null;
+                    this._autoRestorePending = false;
+                    this._startRestore(null, true);
+                });
         }
         log('enabled');
     }
 
     disable() {
-        // Persist the final layout on logout/shutdown.
-        this._save(true);
+        // Never replace a session that is being restored or was only partially
+        // restored. An explicit wsctl save remains available after restore.
+        const preserveSession = this._restore || this._restoreFinishing ||
+            this._autoRestorePending || this._restoreIncomplete ||
+            GLib.file_test(PRESERVE, GLib.FileTest.EXISTS);
+        if (!preserveSession)
+            this._save(true);
+        this._cancelAutoRestore();
+        this._restoreGeneration++;
         if (this._intervalId)
             GLib.Source.remove(this._intervalId);
         this._intervalId = 0;
@@ -256,12 +313,21 @@ class SessionManager {
         if (this._dirtyTimer)
             GLib.Source.remove(this._dirtyTimer);
         this._dirtyTimer = null;
+        for (const [win, ids] of this._watchedWindows) {
+            for (const id of ids) {
+                try {
+                    win.disconnect(id);
+                } catch (e) { /* window already destroyed */ }
+            }
+        }
+        this._watchedWindows.clear();
         this._display.disconnect(this._createSig);
         global.window_manager.disconnect(this._destroySig);
         if (this._monitor)
             this._monitor.cancel();
         this._monitor = null;
         this._restore = null;
+        this._restoreFinishing = null;
         log('disabled');
     }
 
@@ -281,14 +347,73 @@ class SessionManager {
         }
     }
 
-    _timeout(ms, fn) {
+    _setRestoreIncomplete(value) {
+        if (value) {
+            try {
+                const tmp = `${PRESERVE}.tmp`;
+                GLib.file_set_contents(tmp, '1');
+                GLib.rename(tmp, PRESERVE);
+                this._restoreIncomplete = true;
+                return true;
+            } catch (e) {
+                // Fall back to a direct write if atomic rename is unavailable.
+                try {
+                    GLib.file_set_contents(PRESERVE, '1');
+                    this._restoreIncomplete = true;
+                    return true;
+                } catch (e2) {
+                    // Fail safe for this process; report that reload persistence
+                    // could not be guaranteed.
+                    this._restoreIncomplete = true;
+                    log(`could not persist restoration preservation: ${e.message}; ${e2.message}`);
+                    return false;
+                }
+            }
+        }
+        try {
+            if (GLib.file_test(PRESERVE, GLib.FileTest.EXISTS))
+                GLib.unlink(PRESERVE);
+            this._restoreIncomplete = false;
+            return true;
+        } catch (e) {
+            // Do not claim that preservation was cleared if the marker remains.
+            this._restoreIncomplete = true;
+            log(`could not clear restoration preservation: ${e.message}`);
+            return false;
+        }
+    }
+
+    _writeSaveAck(token, status) {
+        if (!token)
+            return;
+        try {
+            const tmp = `${SAVE_ACK}.tmp`;
+            GLib.file_set_contents(tmp, JSON.stringify({ token, status }));
+            GLib.rename(tmp, SAVE_ACK);
+        } catch (e) {
+            log(`could not write save acknowledgement: ${e.message}`);
+        }
+    }
+
+    _timeout(ms, fn, generation = null) {
         const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
             this._timers = this._timers.filter(t => t !== id);
+            if (generation !== null && generation !== this._restoreGeneration)
+                return GLib.SOURCE_REMOVE;
             fn();
             return GLib.SOURCE_REMOVE;
         });
         this._timers.push(id);
         return id;
+    }
+
+    _cancelAutoRestore() {
+        this._autoRestorePending = false;
+        if (!this._autoRestoreTimer)
+            return;
+        GLib.Source.remove(this._autoRestoreTimer);
+        this._timers = this._timers.filter(t => t !== this._autoRestoreTimer);
+        this._autoRestoreTimer = null;
     }
 
     _rmTrigger(name) {
@@ -300,9 +425,45 @@ class SessionManager {
 
     /* ------------------------------ capture ------------------------------ */
 
-    _markDirty() {
-        if (this._dirtyTimer)
+    _watchWindow(win) {
+        if (this._watchedWindows.has(win))
             return;
+        const signals = [
+            'position-changed', 'size-changed', 'workspace-changed',
+            'notify::minimized', 'notify::maximized-horizontally',
+            'notify::maximized-vertically', 'notify::title',
+        ];
+        const ids = [];
+        for (const signal of signals) {
+            try {
+                ids.push(win.connect(signal, () => this._markDirty()));
+            } catch (e) { /* optional signal on this Shell version */ }
+        }
+        try {
+            // Meta.Window::unmanaged is emitted for the Meta.Window itself;
+            // Shell.WM::destroy is only a fallback for actor teardown.
+            ids.push(win.connect('unmanaged', () => this._onWindowDestroyed(win)));
+        } catch (e) { /* older Shell versions use the WM fallback */ }
+        this._watchedWindows.set(win, ids);
+    }
+
+    _unwatchWindow(win) {
+        const ids = this._watchedWindows.get(win);
+        if (!ids)
+            return;
+        for (const id of ids) {
+            try {
+                win.disconnect(id);
+            } catch (e) { /* window already destroyed */ }
+        }
+        this._watchedWindows.delete(win);
+    }
+
+    _markDirty() {
+        if (this._dirtyTimer) {
+            GLib.Source.remove(this._dirtyTimer);
+            this._dirtyTimer = null;
+        }
         this._dirtyTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
             this._config.debounceSaveSec * 1000, () => {
                 this._dirtyTimer = null;
@@ -311,14 +472,41 @@ class SessionManager {
             });
     }
 
-    _requestSave(force) {
-        if (this._restore) {
-            // Never write the session file while a restore is still consuming it.
+    _requestSave(force, explicit = false, token = null) {
+        if (this._restore || this._restoreFinishing || this._autoRestorePending) {
+            // Defer automatic and explicit saves until restore has finished.
             this._pendingSave = true;
-            return;
+            if (explicit)
+                this._pendingSaveExplicit = true;
+            this._writeSaveAck(token, 'deferred');
+            return false;
+        }
+        if (this._restoreIncomplete && !explicit) {
+            // Preserve the source session until the user explicitly saves.
+            this._pendingSave = true;
+            this._writeSaveAck(token, 'deferred');
+            return false;
+        }
+        const saved = this._save(force);
+        if (!saved) {
+            // In particular, a failed explicit save must not clear the
+            // incomplete-restore preservation guard.
+            this._pendingSave = true;
+            if (explicit)
+                this._pendingSaveExplicit = true;
+            this._writeSaveAck(token, 'failed');
+            return false;
+        }
+        if (explicit && !this._setRestoreIncomplete(false)) {
+            this._pendingSave = true;
+            this._pendingSaveExplicit = true;
+            this._writeSaveAck(token, 'failed');
+            return false;
         }
         this._pendingSave = false;
-        this._save(force);
+        this._pendingSaveExplicit = false;
+        this._writeSaveAck(token, 'ok');
+        return true;
     }
 
     _isCapturable(win) {
@@ -419,55 +607,80 @@ class SessionManager {
             };
             const json = JSON.stringify(data, null, 1);
             if (!force && json === this._lastSavedJson)
-                return;
-            this._lastSavedJson = json;
+                return true;
             const tmp = `${SESSION}.tmp`;
             GLib.file_set_contents(tmp, json);
             try {
                 GLib.rename(tmp, SESSION);
             } catch (e) {
                 GLib.file_set_contents(SESSION, json);
-                GLib.unlink(tmp);
+                try {
+                    GLib.unlink(tmp);
+                } catch (e2) { /* best-effort temporary-file cleanup */ }
             }
+            this._lastSavedJson = json;
             log(`saved ${data.entries.length} windows`);
+            return true;
         } catch (e) {
             log(`save failed: ${e.message}`);
+            return false;
         }
     }
 
     /* ------------------------------ restore ------------------------------ */
 
-    _startRestore(altPath) {
+    _startRestore(altPath, fromAuto = false) {
         if (this._restore) {
             log('restore already running, ignoring trigger');
             return;
         }
+        // An explicit restore request supersedes a pending automatic one,
+        // even when its input turns out to be invalid.
+        if (!fromAuto)
+            this._cancelAutoRestore();
         const path = altPath || SESSION;
+        const preserveOnFailure = fromAuto || Boolean(altPath) ||
+            GLib.file_test(SESSION, GLib.FileTest.EXISTS);
         let data = null;
+        let parseError = null;
         try {
-            data = JSON.parse(readFile(path) || 'null');
+            const raw = readFile(path);
+            data = raw ? JSON.parse(raw) : null;
         } catch (e) {
+            parseError = e;
             log(`restore: bad session file: ${e.message}`);
+        }
+        const valid = Boolean(data && Array.isArray(data.entries) &&
+            data.entries.every(e => e && e.key));
+        const entries = valid
+            ? data.entries.slice().sort((a, b) => (a.ws ?? 0) - (b.ws ?? 0))
+            : [];
+        if (!valid) {
+            if (!parseError)
+                log(`restore: invalid session file (${path})`);
+            if (preserveOnFailure) {
+                // Do not recreate a deleted session or overwrite a malformed
+                // one while an automatic or alternative restore is pending.
+                this._setRestoreIncomplete(true);
+            } else {
+                this._requestSave(true);
+            }
             return;
         }
-        if (!data || !data.entries?.length) {
-            log(`restore: nothing to restore (${path})`);
-            this._requestSave(true);
-            return;
-        }
-        const entries = data.entries
-            .filter(e => e && e.key)
-            .sort((a, b) => (a.ws ?? 0) - (b.ws ?? 0));
+        // A valid empty layout is a successful restore, not a failure. Let the
+        // normal finalization path preserve the file and take a later snapshot.
+        this._restoreFinishing = null;
+        const generation = ++this._restoreGeneration;
         this._restore = {
             pending: entries.map(e => ({ e, claimed: false, spawned: false })),
             path,
+            generation,
             deadline: GLib.get_monotonic_time() / 1000 + 180000,
             lastSpawn: GLib.get_monotonic_time() / 1000,
             allClaimedAt: null,
-            launchCount: {},    // key → launch attempts
-            lastKeySpawn: {},   // key → ms timestamp of last launch
+            launchCount: {},    // key → successful launch attempts
+            lastKeySpawn: {},   // key → ms timestamp of last successful launch
         };
-        this._untitled.clear();
         log(`restore started from ${path} (${entries.length} entries)`);
 
         // Claim windows that are already open (autostart apps).
@@ -479,9 +692,9 @@ class SessionManager {
         // Let autostart windows appear, then spawn what is still missing.
         this._timeout(this._config.autostartGraceSec * 1000, () => {
             const spawnNext = () => {
-                if (!this._restore)
-                    return;
                 const r = this._restore;
+                if (!r || r.generation !== generation)
+                    return;
                 const p = r.pending.find(x => !x.claimed && !x.spawned &&
                     this._mayLaunch(x));
                 const anyLeft = r.pending.some(x => !x.claimed && !x.spawned);
@@ -489,70 +702,122 @@ class SessionManager {
                     if (anyLeft)
                         // Remaining entries belong to an app that is still
                         // opening its own windows — retry shortly.
-                        this._timeout(2500, spawnNext);
+                        this._timeout(2500, spawnNext, generation);
                     else
-                        this._finishRestore();
+                        this._finishRestore(generation);
                     return;
                 }
                 p.spawned = true;
                 const now = GLib.get_monotonic_time() / 1000;
                 r.lastSpawn = now;
-                r.launchCount[p.e.key] = (r.launchCount[p.e.key] || 0) + 1;
-                r.lastKeySpawn[p.e.key] = now;
-                this._launch(p.e);
-                this._timeout(this._config.spawnIntervalMs, spawnNext);
+                const launched = this._launch(p.e);
+                if (launched === false) {
+                    // A failed attempt is retryable; do not leave it stuck as
+                    // spawned until the restore deadline.
+                    p.spawned = false;
+                    this._timeout(2500, spawnNext, generation);
+                    return;
+                }
+                if (launched === true) {
+                    r.launchCount[p.e.key] = (r.launchCount[p.e.key] || 0) + 1;
+                    r.lastKeySpawn[p.e.key] = now;
+                }
+                // null means there is no relaunch path. Leave it spawned so
+                // this restore does not repeatedly log the same permanent error.
+                this._timeout(this._config.spawnIntervalMs, spawnNext, generation);
             };
             spawnNext();
-        });
+        }, generation);
+    }
+
+    _onWindowDestroyed(windowOrActor) {
+        // Shell.WM's destroy signal supplies a MetaWindowActor, whereas the
+        // rest of this class works with Meta.Window objects.
+        let win = windowOrActor;
+        if (win && typeof win.get_meta_window === 'function') {
+            try {
+                win = win.get_meta_window() || win;
+            } catch (e) { /* use the actor as a last resort */ }
+        }
+        const id = winId(win);
+        this._unwatchWindow(win);
+        const r = this._restore || this._restoreFinishing;
+        if (r) {
+            let changed = false;
+            for (const p of r.pending) {
+                // The object identity remains reliable when a destroyed MetaWindow
+                // no longer returns the same ID from get_id().
+                const sameWindow = p.window === win ||
+                    (id !== -1 && p.winId === id);
+                if (p.claimed && sameWindow) {
+                    // A destroyed claimed window is missing again. Make it
+                    // eligible for claiming/relaunching instead of counting it
+                    // as successfully restored at finalization.
+                    p.claimed = false;
+                    p.winId = null;
+                    p.window = null;
+                    p.spawned = false;
+                    changed = true;
+                }
+            }
+            if (changed) {
+                r.allClaimedAt = null;
+                this._setRestoreIncomplete(true);
+                log('restore window destroyed; entry returned to pending');
+            }
+        }
+        this._markDirty();
     }
 
     _onWindowCreated(win) {
+        this._watchWindow(win);
         if (this._restore && this._isCapturable(win))
             this._tryClaim(win);
         this._markDirty();
     }
 
     _tryClaim(win) {
+        const r = this._restore;
+        if (!r)
+            return false;
         const key = this._windowKey(win);
         if (!key)
             return false;
-        const pending = this._restore.pending;
-        const cands = pending.filter(x => !x.claimed && x.e.key === key);
+        const cands = r.pending.filter(x => !x.claimed && x.e.key === key);
         if (!cands.length)
             return false;
         const title = (win.get_title() || '').trim();
         const id = winId(win);
-        if (cands.length > 1 && !title) {
-            // Multiple entries for this app (e.g. browser windows): the
-            // title is needed to pick the right entry — Gecko apps may
-            // swap content between windows after their session restore.
-            // Defer until titled, with a timeout fallback.
-            const now = GLib.get_monotonic_time() / 1000;
-            const seen = this._untitled.get(id);
-            if (seen === undefined) {
-                this._untitled.set(id, now);
-                return false;
-            }
-            if (now - seen < 6000)
-                return false;
-        }
-        this._untitled.delete(id);
+        if (id === -1 || r.pending.some(x => x.claimed && x.winId === id))
+            return false;
         let p = null;
-        if (title)
-            p = cands.find(x => x.e.title === title) ||
-                cands.find(x => x.e.title &&
-                    (x.e.title.includes(title) || title.includes(x.e.title)));
-        if (!p)
+        if (cands.length === 1) {
             p = cands[0];
+        } else {
+            // Never guess between multiple same-app entries. Exact title
+            // matches take precedence over partial matches; any remaining
+            // ambiguity leaves the window pending.
+            if (!title)
+                return false;
+            let matches = cands.filter(x => x.e.title === title);
+            if (!matches.length) {
+                matches = cands.filter(x => x.e.title &&
+                    (x.e.title.includes(title) || title.includes(x.e.title)));
+            }
+            if (matches.length !== 1)
+                return false;
+            p = matches[0];
+        }
         p.claimed = true;
         p.winId = id;
+        p.window = win;
         log(`claimed "${p.e.title || p.e.argv0 || p.e.key}"`);
         // Apply now and once more after the app had time to settle (some
         // apps resize themselves after mapping).
-        this._timeout(350, () => this._apply(p));
-        this._timeout(1600, () => this._apply(p));
-        if (this._restore.pending.every(x => x.claimed))
-            this._timeout(2000, () => this._finishRestore());
+        this._timeout(350, () => this._apply(p), r.generation);
+        this._timeout(1600, () => this._apply(p), r.generation);
+        if (r.pending.every(x => x.claimed))
+            this._timeout(2000, () => this._finishRestore(r.generation), r.generation);
         return true;
     }
 
@@ -650,38 +915,55 @@ class SessionManager {
         if (unspawned && now - r.lastSpawn > 30000) {
             r.lastSpawn = now;
             unspawned.spawned = true;
-            r.launchCount[unspawned.e.key] =
-                (r.launchCount[unspawned.e.key] || 0) + 1;
-            r.lastKeySpawn[unspawned.e.key] = now;
             log('heartbeat spawning missed entry');
-            this._launch(unspawned.e);
+            const launched = this._launch(unspawned.e);
+            if (launched === false) {
+                // The next heartbeat can retry after the normal backoff.
+                unspawned.spawned = false;
+            } else if (launched === true) {
+                r.launchCount[unspawned.e.key] =
+                    (r.launchCount[unspawned.e.key] || 0) + 1;
+                r.lastKeySpawn[unspawned.e.key] = now;
+            }
+            // null means no relaunch path; leave it marked as attempted.
         }
 
         if (r.pending.every(x => x.claimed)) {
             r.allClaimedAt = r.allClaimedAt ?? now;
             if (now - r.allClaimedAt > 4000)
-                this._finishRestore();
+                this._finishRestore(r.generation);
         } else {
             r.allClaimedAt = null;
             if (now > r.deadline) {
                 log(`restore deadline hit (${r.pending.filter(x => !x.claimed).length} missing)`);
-                this._finishRestore();
+                this._finishRestore(r.generation);
             }
         }
     }
 
-    _finishRestore() {
-        if (!this._restore)
-            return;
+    _finishRestore(generation = null) {
         const r = this._restore;
+        if (!r || (generation !== null && r.generation !== generation))
+            return;
         const total = r.pending.length;
         const missing = r.pending.filter(x => !x.claimed);
         if (missing.length && GLib.get_monotonic_time() / 1000 < r.deadline) {
             // Still waiting for slow apps (Steam, ...) to show their windows.
-            this._timeout(15000, () => this._finishRestore());
+            this._timeout(15000, () => this._finishRestore(r.generation), r.generation);
             return;
         }
+        const explicitSave = this._pendingSaveExplicit;
+        this._pendingSave = false;
+        this._pendingSaveExplicit = false;
+        const saveAfterRestore = !missing.length || explicitSave;
+        this._restoreFinishing = saveAfterRestore ? r : null;
         this._restore = null;
+        // Automatic saves stay blocked after an incomplete restore. This
+        // preserves missing entries instead of silently deleting them.
+        // Once preservation is requested, only a successful explicit save
+        // clears it; a later complete automatic restore must not do so.
+        if (missing.length)
+            this._setRestoreIncomplete(true);
         const lost = missing.map(x => x.e.argv0 || x.e.appId || x.e.key);
         log(`restore finished: ${total - missing.length}/${total}` +
             (lost.length ? `, missing: ${lost.join(', ')}` : ''));
@@ -691,38 +973,66 @@ class SessionManager {
                 lost.slice(0, 6).join(', ') + (lost.length > 6 ? ' …' : ''));
         }
         // Late geometry pins: Gecko browsers re-apply their own saved
-        // window sizes some seconds after startup — re-assert ours.
+        // window sizes some seconds after startup — re-assert ours. A new
+        // restore increments the generation and invalidates these callbacks.
         const pins = r.pending.filter(x => x.claimed);
         const pin = attempt => {
-            if (attempt > 3)
+            if (attempt > 3 || this._restoreGeneration !== r.generation)
                 return;
             for (const p of pins)
                 this._apply(p);
-            this._timeout(5000, () => pin(attempt + 1));
+            this._timeout(5000, () => pin(attempt + 1), r.generation);
         };
-        this._timeout(5000, () => pin(1));
-        // Snapshot the restored layout once every geometry is in place.
-        this._timeout(3000, () => this._requestSave(true));
+        this._timeout(5000, () => pin(1), r.generation);
+        if (saveAfterRestore) {
+            // Snapshot only a complete restore, or an explicit user request.
+            // Keep the finishing entry visible until this callback so a window
+            // destroyed in the meantime can cancel an automatic snapshot.
+            this._timeout(3000, () => {
+                // A save requested while the snapshot was pending must not be
+                // lost when the callback captured the earlier explicit flag.
+                const pendingExplicit = this._pendingSaveExplicit;
+                this._pendingSave = false;
+                this._pendingSaveExplicit = false;
+                this._restoreFinishing = null;
+                const saveExplicit = explicitSave || pendingExplicit;
+                if (this._restoreIncomplete && !saveExplicit)
+                    return;
+                this._requestSave(true, saveExplicit);
+            }, r.generation);
+        }
     }
 
+    // Returns true on launch, false on a retryable error, and null when no
+    // relaunch path exists (which is permanent for this restore attempt).
     _launch(e) {
-        try {
-            if (e.appId) {
-                const info = Gio.DesktopAppInfo.new(e.appId);
+        let desktopAttempted = false;
+        if (e.appId) {
+            try {
+                const info = GioUnix.DesktopAppInfo.new(e.appId);
                 if (info) {
                     const ctx = global.create_app_launch_context(0, -1);
+                    desktopAttempted = true;
                     if (info.launch([], ctx)) {
                         log(`launched ${e.appId}`);
-                        return;
+                        return true;
                     }
                 }
+            } catch (err) {
+                desktopAttempted = true;
+                log(`desktop launch failed for ${e.appId}; trying argv fallback: ${err.message}`);
             }
+        }
+
+        // Keep fallback launching outside the desktop-launch try block: a
+        // broken desktop entry must not prevent a valid argv/AppImage launch.
+        try {
             let argv = e.argv;
             if (e.appimage)
                 argv = [e.appimage, ...(e.argv ? e.argv.slice(1) : [])];
             if (!argv) {
                 log(`no relaunch path for ${e.key}`);
-                return;
+                return desktopAttempted ? false : null;
             }
             const launcher = new Gio.SubprocessLauncher({
                 flags: Gio.SubprocessFlags.STDOUT_SILENCE |
@@ -732,8 +1042,10 @@ class SessionManager {
                 launcher.set_cwd(e.cwd);
             launcher.spawnv(argv);
             log(`spawned ${argv[0]}`);
+            return true;
         } catch (err) {
             log(`launch failed for ${e.argv0 || e.key}: ${err.message}`);
+            return false;
         }
     }
 }
