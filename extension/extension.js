@@ -39,6 +39,13 @@ const DEFAULTS = {
     blacklist: [],          // substrings matched against app key / argv0
 };
 
+// Most missing apps get the original three-minute deadline. A multi-window
+// app whose windows or titles are still arriving gets additional bounded time;
+// this is especially important for Gecko session restore on Wayland.
+const RESTORE_DEADLINE_MS = 180000;
+const RESTORE_GRACE_MS = 300000;
+const RESTORE_MAX_DEADLINE_MS = 600000;
+
 // argv0 basenames that are plumbing, not a restorable user app
 const SKIP_ARGV0 = [
     'bwrap', 'Xwayland', 'xwaylandvideobridge', 'mutter-x11-frames',
@@ -118,11 +125,19 @@ function winId(win) {
         return win.get_id();
     } catch (e) {
         try {
-            return win.get_stable_sequence();
+            // Namespace the fallback: stable-sequence numbers must never
+            // collide with another window's real id in comparisons.
+            return `seq:${win.get_stable_sequence()}`;
         } catch (e2) {
             return -1;
         }
     }
+}
+
+function frameMatches(win, e) {
+    const rect = win.get_frame_rect();
+    return rect.x === e.x && rect.y === e.y &&
+        rect.width === e.w && rect.height === e.h;
 }
 
 function wmClass(win) {
@@ -219,7 +234,9 @@ class SessionManager {
                 return;
             if (name === TRIG_SAVE) {
                 const token = (readFile(target.get_path()) || '').trim();
-                this._cancelAutoRestore();
+                // Do not cancel a pending auto-restore here: _requestSave
+                // defers with an explicit ack, so the pre-login session is
+                // never overwritten by a save issued before the restore ran.
                 this._requestSave(true, true, token);
                 this._rmTrigger(name);
             } else if (name === TRIG_RESTORE) {
@@ -276,7 +293,7 @@ class SessionManager {
         // kept until normal save/restore logic can safely handle it.
         const hasSession = GLib.file_test(SESSION, GLib.FileTest.EXISTS);
         const willRestore = this._config.autoRestore && hasSession;
-        if (!willRestore && !hasSession)
+        if (!hasSession)
             this._requestSave(false);
 
         // Do not restore a baseline file created by this same enable() call.
@@ -436,7 +453,15 @@ class SessionManager {
         const ids = [];
         for (const signal of signals) {
             try {
-                ids.push(win.connect(signal, () => this._markDirty()));
+                ids.push(win.connect(signal, () => {
+                    // Gecko windows can be created before their titles are
+                    // available. Re-check ambiguous same-app claims as soon
+                    // as a title arrives instead of waiting for the heartbeat.
+                    if (signal === 'notify::title' && this._restore &&
+                        this._isCapturable(win))
+                        this._tryClaim(win);
+                    this._markDirty();
+                }));
             } catch (e) { /* optional signal on this Shell version */ }
         }
         try {
@@ -594,6 +619,19 @@ class SessionManager {
         }
     }
 
+    _isRunningApp(appId) {
+        if (typeof appId !== 'string' || !appId)
+            return false;
+        try {
+            const wanted = appId.toLowerCase();
+            return Shell.AppSystem.get_default().get_running().some(app =>
+                (app.get_id() || '').toLowerCase() === wanted);
+        } catch (e) {
+            // If the shell cannot answer, retain the existing launch fallback.
+            return false;
+        }
+    }
+
     _hasApp(win) {
         return this._app(win) !== null;
     }
@@ -671,12 +709,14 @@ class SessionManager {
         // normal finalization path preserve the file and take a later snapshot.
         this._restoreFinishing = null;
         const generation = ++this._restoreGeneration;
+        const now = GLib.get_monotonic_time() / 1000;
         this._restore = {
             pending: entries.map(e => ({ e, claimed: false, spawned: false })),
             path,
             generation,
-            deadline: GLib.get_monotonic_time() / 1000 + 180000,
-            lastSpawn: GLib.get_monotonic_time() / 1000,
+            deadline: now + RESTORE_DEADLINE_MS,
+            maxDeadline: now + RESTORE_MAX_DEADLINE_MS,
+            lastSpawn: now,
             allClaimedAt: null,
             launchCount: {},    // key → successful launch attempts
             lastKeySpawn: {},   // key → ms timestamp of last successful launch
@@ -718,10 +758,8 @@ class SessionManager {
                     this._timeout(2500, spawnNext, generation);
                     return;
                 }
-                if (launched === true) {
-                    r.launchCount[p.e.key] = (r.launchCount[p.e.key] || 0) + 1;
-                    r.lastKeySpawn[p.e.key] = now;
-                }
+                if (launched === true)
+                    this._noteLaunch(p.e.key, now);
                 // null means there is no relaunch path. Leave it spawned so
                 // this restore does not repeatedly log the same permanent error.
                 this._timeout(this._config.spawnIntervalMs, spawnNext, generation);
@@ -796,16 +834,21 @@ class SessionManager {
         } else {
             // Never guess between multiple same-app entries. Exact title
             // matches take precedence over partial matches; any remaining
-            // ambiguity leaves the window pending.
-            if (!title)
+            // ambiguity leaves the window pending. Keep the restore alive for
+            // a bounded grace period so a late title can resolve it.
+            if (!title) {
+                this._extendRestore(GLib.get_monotonic_time() / 1000);
                 return false;
+            }
             let matches = cands.filter(x => x.e.title === title);
             if (!matches.length) {
                 matches = cands.filter(x => x.e.title &&
                     (x.e.title.includes(title) || title.includes(x.e.title)));
             }
-            if (matches.length !== 1)
+            if (matches.length !== 1) {
+                this._extendRestore(GLib.get_monotonic_time() / 1000);
                 return false;
+            }
             p = matches[0];
         }
         p.claimed = true;
@@ -821,6 +864,28 @@ class SessionManager {
         return true;
     }
 
+    _extendRestore(now) {
+        const r = this._restore;
+        if (!r || !Number.isFinite(r.deadline))
+            return;
+        const maxDeadline = Number.isFinite(r.maxDeadline)
+            ? r.maxDeadline : r.deadline + RESTORE_MAX_DEADLINE_MS;
+        // Heartbeats may report the same ambiguous window repeatedly. The
+        // hard cap prevents that from keeping a restore alive forever.
+        r.deadline = Math.min(maxDeadline,
+            Math.max(r.deadline, now + RESTORE_GRACE_MS));
+    }
+
+    _noteLaunch(key, now) {
+        const r = this._restore;
+        if (!r)
+            return;
+        r.launchCount[key] = (r.launchCount[key] || 0) + 1;
+        r.lastKeySpawn[key] = now;
+        if (r.pending.filter(x => x.e.key === key).length > 1)
+            this._extendRestore(now);
+    }
+
     // Launch at most one instance per app while that app is still
     // producing windows itself (browsers reopen their extra windows via
     // session restore); only spawn again once all its windows are claimed.
@@ -829,50 +894,88 @@ class SessionManager {
         if (!r)
             return true;
         const key = p.e.key;
-        if (!(r.launchCount[key] || 0))
+        if (!(r.launchCount[key] || 0)) {
+            const sameAppEntries = r.pending.filter(x => x.e.key === key);
+            if (sameAppEntries.length > 1 && this._isRunningApp(p.e.appId)) {
+                // A running browser may still be restoring hidden windows.
+                // Another launch can create duplicate windows or tabs, so wait
+                // for the existing process to produce claimable windows.
+                return false;
+            }
             return true;
+        }
         const now = GLib.get_monotonic_time() / 1000;
         const windows = global.display.get_tab_list(Meta.TabList.NORMAL, null)
             .filter(w => this._isCapturable(w) && this._windowKey(w) === key)
             .length;
         const claimed = r.pending.filter(x => x.claimed && x.e.key === key)
             .length;
+        const unclaimed = r.pending.filter(x => !x.claimed && x.e.key === key)
+            .length;
+        // A browser can take minutes to produce its first capturable window.
+        // Do not launch another instance while the first one has produced no
+        // claimed window; that would create duplicate browser windows.
+        if (unclaimed > 1 && claimed === 0)
+            return false;
         return windows <= claimed && now - (r.lastKeySpawn[key] || 0) > 4000;
     }
 
     _apply(p) {
-        const win = findWindowById(p.winId);
-        if (!win)
-            return;
         const e = p.e;
         try {
+            const win = findWindowById(p.winId);
+            if (!win)
+                return;
+
+            const flags = e.maximized || 0;
+            const hasGeometry = [e.x, e.y, e.w, e.h]
+                .every(value => Number.isFinite(value));
+            const wsRequested = Number.isInteger(e.ws) && e.ws >= 0;
+            const monitorRequested = Number.isInteger(e.monitor) && e.monitor >= 0;
+            const same = hasGeometry && frameMatches(win, e);
+            // Out-of-range monitors (unplugged screen) are skipped, not chased.
+            const monitorOk = !monitorRequested ||
+                e.monitor >= global.display.get_n_monitors() ||
+                win.get_monitor() === e.monitor;
+            const wsOk = !wsRequested || wsIndexOf(win) === e.ws;
+            const maximizedOk = flags ?
+                (win.maximized || 0) === flags : !(win.maximized || 0);
+            const geometryOk = maximizedOk && (!hasGeometry || same);
+            // Idempotent exit: re-applying to a window that already matches the
+            // saved state would unminimize/re-minimize minimized windows on every
+            // heartbeat and pin, flashing them repeatedly.
+            if (monitorOk && wsOk && geometryOk &&
+                !!e.minimized === !!win.minimized)
+                return;
+
             if (win.minimized)
                 win.unminimize();
 
-            const wm = global.workspace_manager;
-            if (e.ws >= 0) {
+            if (!wsOk) {
+                const wm = global.workspace_manager;
                 const idx = Math.min(e.ws, wm.get_n_workspaces() - 1);
                 const target = wm.get_workspace_by_index(idx);
                 if (target && !wsContains(target, win))
                     win.change_workspace(target);
             }
-            if (e.monitor >= 0 && win.get_monitor() !== e.monitor)
+            if (!monitorOk)
                 win.move_to_monitor(e.monitor);
 
-            const flags = e.maximized || 0;
-            const rect = win.get_frame_rect();
-            const same = rect.x === e.x && rect.y === e.y &&
-                rect.width === e.w && rect.height === e.h;
             if (flags) {
-                if (win.maximized !== flags || !same) {
+                // Workspace/monitor changes and unminimizing can alter the
+                // frame, so check its current state before deciding.
+                const geometryMismatch = hasGeometry && !frameMatches(win, e);
+                if ((win.maximized || 0) !== flags || geometryMismatch) {
                     win.unmaximize();
-                    win.move_resize_frame(true, e.x, e.y, e.w, e.h);
+                    if (hasGeometry)
+                        win.move_resize_frame(true, e.x, e.y, e.w, e.h);
                     win.maximize(flags);
                 }
             } else {
                 if (win.maximized)
                     win.unmaximize();
-                if (!same) {
+                // Unmaximizing can change the frame too; check it afresh.
+                if (hasGeometry && !frameMatches(win, e)) {
                     // On Wayland, plain move_resize_frame often only applies
                     // the size; a preceding move_frame is required (same
                     // approach tiling-assistant uses).
@@ -883,7 +986,7 @@ class SessionManager {
             if (e.minimized)
                 win.minimize();
         } catch (err) {
-            log(`apply failed for ${e.argv0 || e.key}: ${err.message}`);
+            log(`apply failed for ${e?.argv0 || e?.key || 'unknown'}: ${err.message}`);
         }
     }
 
@@ -921,12 +1024,22 @@ class SessionManager {
                 // The next heartbeat can retry after the normal backoff.
                 unspawned.spawned = false;
             } else if (launched === true) {
-                r.launchCount[unspawned.e.key] =
-                    (r.launchCount[unspawned.e.key] || 0) + 1;
-                r.lastKeySpawn[unspawned.e.key] = now;
+                this._noteLaunch(unspawned.e.key, now);
             }
             // null means no relaunch path; leave it marked as attempted.
         }
+
+        const slowMultiWindowApp = r.pending.some(x => {
+            if (x.claimed)
+                return false;
+            const key = x.e.key;
+            if (r.pending.filter(y => y.e.key === key).length <= 1)
+                return false;
+            return Boolean(r.launchCount && r.launchCount[key]) ||
+                this._isRunningApp(x.e.appId);
+        });
+        if (slowMultiWindowApp)
+            this._extendRestore(now);
 
         if (r.pending.every(x => x.claimed)) {
             r.allClaimedAt = r.allClaimedAt ?? now;
@@ -955,7 +1068,10 @@ class SessionManager {
         const explicitSave = this._pendingSaveExplicit;
         this._pendingSave = false;
         this._pendingSaveExplicit = false;
-        const saveAfterRestore = !missing.length || explicitSave;
+        // A save deferred by an incomplete restore must not overwrite the
+        // source session. The CLI asks the user to retry after the restore;
+        // only a fresh explicit save may accept the current, partial layout.
+        const saveAfterRestore = !missing.length;
         this._restoreFinishing = saveAfterRestore ? r : null;
         this._restore = null;
         // Automatic saves stay blocked after an incomplete restore. This
@@ -996,7 +1112,10 @@ class SessionManager {
                 this._pendingSaveExplicit = false;
                 this._restoreFinishing = null;
                 const saveExplicit = explicitSave || pendingExplicit;
-                if (this._restoreIncomplete && !saveExplicit)
+                // A destroyed window or an earlier incomplete restore keeps
+                // the preservation guard set. Deferred requests must not
+                // bypass it; an explicit save after finalization can retry.
+                if (this._restoreIncomplete)
                     return;
                 this._requestSave(true, saveExplicit);
             }, r.generation);

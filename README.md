@@ -27,6 +27,8 @@ free-floating — regardless of which tiling method created the layout. It does
 - **Multi-window aware**: several windows of the same app are matched by title,
   so a browser with two windows on different workspaces comes back correctly,
   even if the browser's own session-restore shuffles content between windows.
+  Late or initially untitled windows are retried during a bounded grace period;
+  ambiguous windows are never guessed.
 - **Launch methods**: `.desktop` entries (incl. Flatpak), plain argv + cwd, or
   AppImage (`APPIMAGE` env of the running process).
 - **Manual snapshots** via the bundled `wsctl` CLI: save named layouts and switch
@@ -91,7 +93,9 @@ explicit file path. `wsctl save` waits for the extension to confirm the session
 write; if it cannot confirm one, it exits nonzero instead of copying a stale
 layout. Set `WSCTL_SAVE_TIMEOUT` to change the wait in seconds (default: `10`).
 A save requested during a restore is reported as deferred and does not copy a
-named layout; retry it after the restore finishes.
+named layout; retry it after the restore finishes. If the restore is incomplete,
+the deferred request is discarded and preservation remains active; run
+`wsctl save` again after it finishes to explicitly accept the current layout.
 
 On login the session stored in `~/.config/workspace-restore/session.json` is
 restored automatically after a short delay (configurable), giving autostart a
@@ -121,7 +125,12 @@ chance to bring its own windows first.
   `move_frame`), with delayed re-application to survive apps that resize
   themselves after mapping.
 - A 5 s heartbeat re-claims missed windows and finishes the restore robustly;
-  saves are suppressed while a restore is running.
+  title changes also trigger a claim attempt. Slow multi-window apps get up to
+  ten minutes for their windows and titles to arrive, and a second instance is
+  not launched while the first has produced no claimed window. For multi-window
+  apps, an already-running instance is not launched again during that restore;
+  the existing windows and titles are allowed to arrive. Saves are suppressed
+  while a restore is running.
 
 ## Known limitations
 
@@ -139,8 +148,12 @@ chance to bring its own windows first.
   current layout. The internal
   `session-preserve` marker keeps this guard across extension reloads;
   `wsctl clear` resets it.
-- Same-app windows with ambiguous or missing titles are left pending instead of
-  being matched arbitrarily. Give those windows distinct titles when possible.
+- Same-app windows with ambiguous or missing titles are left pending during a
+  bounded grace period instead of being matched arbitrarily. Give those windows
+  distinct titles when possible.
+- Monitors are addressed by index. If monitors are unplugged or permuted, a
+  saved window whose monitor index no longer exists is left on its current
+  screen rather than being chased to a stale index.
 
 ## Development
 

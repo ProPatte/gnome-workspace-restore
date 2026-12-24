@@ -16,19 +16,31 @@ LAYOUTS="$DIR/layouts"
 
 summary() {
     local f="${1:-$SESS}"
-    python3 - "$f" <<'PY'
+    local error_status="${2:-0}"
+    python3 - "$f" "$error_status" <<'PY'
 import json, sys
 try:
-    d = json.load(open(sys.argv[1]))
+    with open(sys.argv[1]) as f:
+        d = json.load(f)
+    if not isinstance(d, dict) or not isinstance(d.get('entries'), list):
+        raise ValueError('invalid session')
+    saved = d.get('saved', 'unknown time')
+    print(f"saved at: {saved}  ({len(d['entries'])} windows)")
 except Exception:
-    print(f"no session saved in {sys.argv[1]}"); raise SystemExit
-print(f"saved at: {d['saved']}  ({len(d['entries'])} windows)")
+    print(f"no session saved in {sys.argv[1]}")
+    raise SystemExit(int(sys.argv[2]))
 ws = {}
 for e in d['entries']:
-    ws.setdefault(e['ws'] if e['ws'] is not None else '?', []).append(
-        (e.get('title') or e.get('argv0') or e.get('key'),
-         f"{e['x']},{e['y']} {e['w']}x{e['h']}" + (" [max]" if e.get('maximized') else ""))
-)
+    # A damaged entry should not make the whole status command fail.
+    if not isinstance(e, dict):
+        continue
+    workspace = e.get('ws')
+    workspace = '?' if workspace is None else str(workspace)
+    ws.setdefault(workspace, []).append(
+        (e.get('title') or e.get('argv0') or e.get('key') or 'unknown',
+         f"{e.get('x', 0)},{e.get('y', 0)} {e.get('w', 0)}x{e.get('h', 0)}"
+         + (" [max]" if e.get('maximized') else ""))
+    )
 for k in sorted(ws, key=lambda x: str(x)):
     print(f"  workspace {k}:")
     for t, g in ws[k]:
@@ -114,15 +126,36 @@ wait_for_clear() {
     return 1
 }
 
+usage() {
+    cat <<'EOF'
+wsctl - control the GNOME workspace session restorer
+
+  wsctl save [name]     capture current apps/workspaces/positions now
+                        (optionally also store as named layout)
+  wsctl restore [name]  relaunch windows back into the saved layout
+                        (no name: current session, name: saved layout)
+  wsctl layouts         list saved layout names
+  wsctl status          show what is currently saved
+  wsctl clear           delete the saved session (layouts are kept)
+EOF
+}
+
 case "${1:-status}" in
     save)
         mkdir -p "$DIR" "$LAYOUTS"
         wait_for_save
-        if [ $# -ge 2 ]; then
-            [ -f "$SESS" ] && cp "$SESS" "$(layout_file "$2")" \
-                && echo "layout saved: $2"
+        if [ ! -f "$SESS" ]; then
+            echo "session file missing after confirmed save" >&2
+            exit 1
         fi
-        summary ;;
+        if [ $# -ge 2 ]; then
+            if ! cp "$SESS" "$(layout_file "$2")"; then
+                echo "could not save layout: $2" >&2
+                exit 1
+            fi
+            echo "layout saved: $2"
+        fi
+        summary "$SESS" 1 ;;
     restore)
         mkdir -p "$DIR"
         target=''
@@ -147,5 +180,5 @@ case "${1:-status}" in
         rm -f "$SESS" "$DIR/session-preserve"
         echo "saved session deleted" ;;
     *)
-        sed -n '2,10p' "$0"; exit 1 ;;
+        usage; exit 1 ;;
 esac

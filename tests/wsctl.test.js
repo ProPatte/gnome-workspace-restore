@@ -65,6 +65,16 @@ function mockSave(f, status = 'ok') {
     `, 'mock-save', f.config, f.session, status], { stdio: 'ignore' });
 }
 
+function mockSaveWithoutSession(f) {
+    return spawn('bash', ['-c', `
+        while [ ! -f "$1/trigger-save" ]; do sleep 0.05; done
+        token=$(cat "$1/trigger-save")
+        printf '{"token":"%s","status":"ok"}' "$token" > "$1/save-ack.tmp"
+        mv -f "$1/save-ack.tmp" "$1/save-ack"
+        rm -f "$1/trigger-save"
+    `, 'mock-save', f.config], { stdio: 'ignore' });
+}
+
 function runRaw(f, args, extraEnv = {}, mockStatus = 'ok') {
     const mock = args[0] === 'save' && mockStatus ? mockSave(f, mockStatus) : null;
     const result = spawnSync('bash', [wsctl, ...args], {
@@ -135,4 +145,53 @@ test('wsctl retains explicit paths containing a slash', t => {
     assert.strictEqual(
         fs.readFileSync(path.join(f.config, 'trigger-restore'), 'utf8'),
         fs.realpathSync(explicit));
+});
+
+test('wsctl fails with a clear error when the confirmed session file is missing', t => {
+    const f = fixture(t);
+    fs.unlinkSync(f.session);
+    // Acknowledges the save without (re)creating the session file.
+    const mock = mockSaveWithoutSession(f);
+    const result = spawnSync('bash', [wsctl, 'save', 'missing'], {
+        cwd: f.root,
+        env: { ...process.env, HOME: f.home, WSCTL_SAVE_TIMEOUT: '5' },
+        encoding: 'utf8',
+    });
+    mock.kill();
+    assert.notStrictEqual(result.status, 0);
+    assert.match(result.stderr, /session file missing/);
+    assert.strictEqual(fs.existsSync(path.join(f.layouts, 'missing.json')), false);
+});
+
+test('wsctl plain save fails when the confirmed session file is missing', t => {
+    const f = fixture(t);
+    fs.unlinkSync(f.session);
+    const mock = mockSaveWithoutSession(f);
+    const result = spawnSync('bash', [wsctl, 'save'], {
+        cwd: f.root,
+        env: { ...process.env, HOME: f.home, WSCTL_SAVE_TIMEOUT: '5' },
+        encoding: 'utf8',
+    });
+    mock.kill();
+    assert.notStrictEqual(result.status, 0);
+    assert.match(result.stderr, /session file missing/);
+});
+
+test('wsctl status tolerates corrupt entry fields', t => {
+    const f = fixture(t);
+    fs.writeFileSync(f.session, JSON.stringify({
+        entries: [{ key: 'x' }, null, { key: 'y', ws: ['bad'] }],
+    }));
+    const result = run(f, ['status']);
+    assert.match(result.stdout, /unknown time/);
+    assert.match(result.stdout, /workspace \?:/);
+    assert.strictEqual(result.stderr.includes('Traceback'), false);
+});
+
+test('wsctl usage lists all commands on unknown input', t => {
+    const f = fixture(t);
+    const result = runRaw(f, ['bogus'], {}, null);
+    assert.strictEqual(result.status, 1);
+    for (const cmd of ['save', 'restore', 'layouts', 'status', 'clear'])
+        assert.match(result.stdout, new RegExp(`wsctl ${cmd} `));
 });
